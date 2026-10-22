@@ -1445,6 +1445,18 @@ struct ggml_cuda_stream_context {
     }
 };
 
+// q8_1 activations of the last MMVQ call, reused when the next MMVQ call quantizes the same src1 (e.g. Q/K/V).
+// Valid only within one graph evaluation; invalidated at the start of each one.
+#define GGML_CUDA_MMVQ_Q8_CACHE_SIZE (4u << 20)
+struct ggml_cuda_mmvq_q8_cache {
+    void              * buf   = nullptr;
+    bool                valid = false;
+    const ggml_tensor * src1  = nullptr;
+    const void        * data  = nullptr;
+    int64_t             ne[GGML_MAX_DIMS] = {};
+    size_t              nb[GGML_MAX_DIMS] = {};
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1456,6 +1468,8 @@ struct ggml_backend_cuda_context {
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
 
     int curr_stream_no = 0;
+
+    ggml_cuda_mmvq_q8_cache mmvq_q8_cache;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context

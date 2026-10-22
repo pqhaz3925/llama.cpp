@@ -3746,6 +3746,54 @@ struct test_amax_rescale : public test_case {
     }
 };
 
+// several MUL_MATs reading the same activations (e.g. Q/K/V projections), with a MUL_MAT on other activations in between
+struct test_mul_mat_shared_src1 : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SHARED_SRC1";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_a, m, n, k);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_shared_src1(ggml_type type_a = GGML_TYPE_Q4_0, int64_t m = 64, int64_t n = 1, int64_t k = 256)
+        : type_a(type_a), m(m), n(n), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * x = ggml_scale(ctx, b, 0.5f);
+        ggml_tensor * y = ggml_scale(ctx, b, 2.0f);
+
+        ggml_tensor * w[4];
+        for (int i = 0; i < 4; ++i) {
+            w[i] = ggml_new_tensor_2d(ctx, type_a, k, m);
+            ggml_set_name(w[i], ("w" + std::to_string(i)).c_str());
+        }
+
+        ggml_tensor * out = ggml_mul_mat(ctx, w[0], x);
+        out = ggml_add(ctx, out, ggml_mul_mat(ctx, w[1], x));
+        out = ggml_add(ctx, out, ggml_mul_mat(ctx, w[2], y));
+        out = ggml_add(ctx, out, ggml_mul_mat(ctx, w[3], x));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_SILU_BACK
 struct test_silu_back : public test_case {
     const ggml_type type;
@@ -10850,6 +10898,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_amax_rescale(ne, 1e5f));
     }
     test_cases.emplace_back(new test_amax_rescale({512, 6, 1, 1}, 1.0f));
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4 }) {
+        for (int64_t n : { 1, 3, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_shared_src1(type_a, 64, n, 256));
+        }
+    }
     test_cases.emplace_back(new test_silu_back());
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
