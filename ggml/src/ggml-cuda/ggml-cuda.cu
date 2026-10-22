@@ -3782,6 +3782,41 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    // amax rescale chain from build_amax_src1_f16: ABS, POOL_1D, SCALE, LOG, SCALE, CEIL, CLAMP, SCALE, EXP, DIV
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_ABS && i + 9 < cgraph->n_nodes) {
+        static const enum ggml_op amax_ops[10] = { GGML_OP_UNARY, GGML_OP_POOL_1D, GGML_OP_SCALE, GGML_OP_LOG, GGML_OP_SCALE,
+                                                   GGML_OP_UNARY, GGML_OP_CLAMP, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_DIV };
+        const int amax_outs[2] = { i + 8, i + 9 };
+        ggml_tensor ** n = cgraph->nodes + i;
+        const ggml_tensor * x = node->src[0];
+        bool ok = ggml_can_fuse_subgraph(cgraph, i, 10, amax_ops, amax_outs, 2);
+        for (int k = 1; ok && k < 9; ++k) {
+            ok = n[k]->src[0] == n[k - 1] && n[k]->type == GGML_TYPE_F32 && ggml_is_contiguous(n[k]);
+        }
+        if (ok) {
+            const int32_t * pp = (const int32_t *) n[1]->op_params;
+            ok = ggml_get_unary_op(n[5]) == GGML_UNARY_OP_CEIL && ggml_get_unary_op(n[8]) == GGML_UNARY_OP_EXP &&
+                 n[9]->src[0] == x && n[9]->src[1] == n[8] &&
+                 x->type == GGML_TYPE_F32 && n[0]->type == GGML_TYPE_F32 && n[9]->type == GGML_TYPE_F32 &&
+                 ggml_is_contiguous(x) && ggml_is_contiguous(n[0]) && ggml_is_contiguous(n[9]) && ggml_are_same_shape(x, n[9]) &&
+                 pp[0] == GGML_OP_POOL_MAX && pp[1] == x->ne[0] && pp[2] == x->ne[0] && pp[3] == 0 &&
+                 n[1]->ne[0] == 1 && ggml_nelements(n[8]) == ggml_nrows(x);
+        }
+        if (ok) {
+            // the kernel reads a whole row before writing it, so y may alias x exactly; e must not overlap either
+            const char * xb = (const char *) x->data;     const char * xe = xb + ggml_nbytes(x);
+            const char * yb = (const char *) n[9]->data;  const char * ye = yb + ggml_nbytes(n[9]);
+            const char * eb = (const char *) n[8]->data;  const char * ee = eb + ggml_nbytes(n[8]);
+            const bool y_ok = yb == xb || ye <= xb || yb >= xe;
+            const bool e_ok = (ee <= xb || eb >= xe) && (ee <= yb || eb >= ye);
+            ok = y_ok && e_ok;
+        }
+        if (ok) {
+            ggml_cuda_op_amax_rescale(*cuda_ctx, n);
+            return 9;
+        }
+    }
+
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
